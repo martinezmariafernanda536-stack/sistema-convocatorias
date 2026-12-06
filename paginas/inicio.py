@@ -89,7 +89,8 @@ tarjeta(c[1], len(actores_pend), "actores por crear en CICLOPE",
         "paginas/bandeja.py", "Ver actores pendientes")
 tarjeta(c[2], len(base_err), "convocatorias de la base con errores", "Datos por corregir en la base revisada",
         "paginas/base.py", "Corregir en la base", alerta=bool(base_err))
-tarjeta(c[3], len(abiertas), "convocatorias abiertas en la base", f"de {len(por_estado['Aprobada'])} en total",
+tarjeta(c[3], len(abiertas), "aprobadas y abiertas para publicar",
+        f"Ya revisadas, con cierre vigente · de {len(por_estado['Aprobada'])} en la base (sin contar las permanentes)",
         "paginas/tablero.py", "Ver dashboard e informes")
 
 if por_estado["Por completar"]:

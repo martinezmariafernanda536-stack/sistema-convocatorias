@@ -271,21 +271,64 @@ def _repetida(item):
     return item is not None and str(item.get("id", "")).startswith(REPETIDA)
 
 
+def _renombradas(pares):
+    """Ids de las convocatorias de Airtable a las que en Airtable les cambiaron el nombre o la fecha de registro.
+
+    Son las que una fila del export reconoce como la misma convocatoria (mismo enlace o nombre equivalente, mismo año)
+    sin coincidir exactamente, siempre que ninguna otra fila del export sea exactamente esa convocatoria: entonces la
+    fila es la misma de antes con otro nombre y se le aplican los cambios."""
+    exactas = {i["id"] for i, e in pares if i is not None and e}
+    vistas, salida = set(), set()
+    for i, e in pares:
+        if (i is not None and not e and not _repetida(i) and str(i.get("origen", "")).startswith(ORIGEN)
+                and i.get("estado") != "Descartada" and i["id"] not in exactas and i["id"] not in vistas):
+            salida.add(i["id"])
+            vistas.add(i["id"])
+    return salida
+
+
+def ya_no_estan(items, pares):
+    """Convocatorias que llegaron de Airtable y ya no aparecen en el export (se borraron en Airtable, o se les cambió el
+    nombre y la fecha y ahora están como otra fila). No se retiran solas: la persona decide."""
+    emparejadas = {i["id"] for i, _ in pares if i is not None}
+    return [i for i in items if str(i.get("origen", "")).startswith(ORIGEN) and i.get("estado") != "Descartada"
+            and i["id"] not in emparejadas]
+
+
 def revisar_actualizacion(df_crudo, almacen):
     """Vista previa, sin cambiar nada: cuántas filas del export son nuevas y cuántas ya están."""
     _, registros = _filas_export(df_crudo)
-    pares = _emparejar(registros, almacen.items())
+    items = almacen.items()
+    pares = _emparejar(registros, items)
+    renombradas = _renombradas(pares)
     nuevas = sum(1 for p, _ in pares if p is None)
     editadas = sum(1 for p, _ in pares if p is not None and not _repetida(p) and editada_en_el_sistema(p))
-    parecidas = sum(1 for p, e in pares if p is not None and (_repetida(p) or not e and not editada_en_el_sistema(p)))
+    parecidas = sum(1 for p, e in pares if p is not None and (_repetida(p) or not e and p["id"] not in renombradas
+                                                                and not editada_en_el_sistema(p)))
     return {"filas": len(registros), "nuevas": nuevas, "ya_estan": len(registros) - nuevas,
             "se_pueden_actualizar": len(registros) - nuevas - editadas - parecidas, "editadas_aqui": editadas,
-            "iguales_a_otra": parecidas}
+            "iguales_a_otra": parecidas, "renombradas": len(renombradas), "ya_no_estan": ya_no_estan(items, pares)}
+
+
+def retirar(almacen, items, usuario, motivo="Ya no está en Airtable"):
+    """Retira convocatorias (quedan en «Descartadas y anuladas», de donde se pueden restaurar a su estado anterior)."""
+    from bandeja.almacen import ahora
+    with almacen.lote(f"Retiradas {len(items)} convocatorias que ya no están en Airtable"):
+        for item in items:
+            item.setdefault("meta", {})["estado_anterior"] = item["estado"]
+            item["estado"], item["observacion"] = "Descartada", motivo
+            item.setdefault("historial", []).append({"fecha": ahora(), "usuario": usuario,
+                                                     "accion": "Retirada de la base" if item["meta"]["estado_anterior"] == "Aprobada"
+                                                     else "Descartada", "detalle": motivo})
+            almacen.guardar_item(item)
+    return len(items)
 
 
 def actualizar(df_crudo, almacen, hoy=None, tipos_corregidos=None, todo_a_revision=False):
     """Trae lo último de un export de Airtable SIN borrar nada del sistema.
 
+    - Convocatoria a la que en Airtable le cambiaron el nombre o la fecha de registro (mismo enlace): se actualiza como
+      cualquier otra (y pasa a la base si ya tiene las tres verificaciones).
     - Convocatoria que no está: se agrega como en la migración (a la base si tenía las tres verificaciones; si no, a
       Revisar convocatorias), con las mismas correcciones automáticas.
     - Convocatoria que ya está y nadie ha tocado en este sistema: se actualiza con lo que cambió en Airtable.
@@ -297,6 +340,7 @@ def actualizar(df_crudo, almacen, hoy=None, tipos_corregidos=None, todo_a_revisi
     df, registros = _filas_export(df_crudo)
     items = almacen.items()
     pares = _emparejar(registros, items)
+    renombradas = _renombradas(pares)
     catalogo = almacen.catalogo()
     del_export = construir_desde_base(df, tipos_corregidos)
     actores_nuevos = [a for a in del_export.actores.values()
@@ -304,7 +348,7 @@ def actualizar(df_crudo, almacen, hoy=None, tipos_corregidos=None, todo_a_revisi
     for a in actores_nuevos:
         catalogo.agregar(a)
     cambiar, detalle = [], []
-    res = {"filas": len(registros), "nuevas": 0, "a_la_base": 0, "a_revisar": 0, "actualizadas": 0,
+    res = {"filas": len(registros), "nuevas": 0, "a_la_base": 0, "a_revisar": 0, "actualizadas": 0, "renombradas": 0,
            "sin_cambios": 0, "editadas_aqui": 0, "iguales_a_otra": 0, "actores_nuevos": len(actores_nuevos)}
     tocados = set()
     for n, (reg, (item, exacta)) in enumerate(zip(registros, pares)):
@@ -333,7 +377,8 @@ def actualizar(df_crudo, almacen, hoy=None, tipos_corregidos=None, todo_a_revisi
             detalle.append({"Fila": n + 2, "Convocatoria": nombre,
                             "Resultado": "Repetida en este mismo export (otra fila es la misma convocatoria): no se agrega dos veces"})
             continue
-        if not exacta or item["id"] in tocados:
+        renombrada = not exacta and item["id"] in renombradas
+        if (not exacta and not renombrada) or item["id"] in tocados:
             # otra fila con la misma convocatoria del mismo año (por ejemplo, el mismo enlace): no se duplica ni se
             # mezcla con la que ya está
             res["iguales_a_otra"] += 1
@@ -351,6 +396,7 @@ def actualizar(df_crudo, almacen, hoy=None, tipos_corregidos=None, todo_a_revisi
         if not distintos and not pasa_a_base:
             res["sin_cambios"] += 1
             continue
+        antes = str(item["datos"].get("Nombre de la Convocatoria", ""))
         item["datos"] = {**item["datos"], **{k: datos[k] for k in distintos}}
         item["meta"]["pendientes"] = pendientes
         if pasa_a_base:
@@ -361,7 +407,10 @@ def actualizar(df_crudo, almacen, hoy=None, tipos_corregidos=None, todo_a_revisi
                                                  "detalle": "Campos: " + ", ".join(distintos)[:300]})
         cambiar.append(item)
         res["actualizadas"] += 1
-        detalle.append({"Fila": n + 2, "Convocatoria": nombre, "Resultado": "Actualizada: " + ", ".join(distintos)[:200]
+        res["renombradas"] += renombrada
+        detalle.append({"Fila": n + 2, "Convocatoria": nombre, "Resultado": (
+                            f"Renombrada en Airtable (antes «{antes[:70]}»). " if renombrada and antes != nombre else "")
+                        + ("Actualizada: " + ", ".join(distintos)[:200] if distintos else "Sin cambios en los datos")
                         + ("; pasó a la base (ya tenía las tres verificaciones)" if pasa_a_base else "")})
     if actores_nuevos:
         almacen.reemplazar_catalogo(catalogo)

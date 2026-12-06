@@ -911,3 +911,39 @@ def test_airtable_no_duplica_lo_que_esta_en_revision_ni_lo_repetido(almacen):
     assert res["nuevas"] == 1, res
     assert nombres.count("Subvención Nueva Totalmente Distinta 2027") == 1
     assert len(almacen.items()) == total + 3
+
+
+def test_airtable_renombrada_se_actualiza_y_las_que_ya_no_estan_se_pueden_retirar(almacen):
+    """Si en Airtable le cambian el nombre a una convocatoria (mismo enlace), se actualiza la que ya estaba (y pasa a la
+    base si ya está verificada). Las que ya no están en el export se listan y solo se retiran si la persona lo decide."""
+    from calidad import migracion as MG
+    from bandeja import flujo as F
+    df = pd.read_csv(Path(__file__).resolve().parents[1] / "datos" / "airtable_actual.csv", dtype=str)
+    V = MG.VERIFICACIONES_AIRTABLE
+    df1 = df.copy()
+    df1.loc[0, V[2]] = None                                    # la fila 0 entra sin la tercera verificación
+    MG.migrar(df1, almacen)
+    total = len(almacen.items())
+    nombre0 = str(df.loc[0, "Nombre de la Convocatoria"]).strip()
+    (orig,) = [i for i in almacen.items() if i["datos"]["Nombre de la Convocatoria"] == nombre0]
+    assert orig["estado"] == "Por revisar"
+    df2 = df.copy()
+    df2.loc[0, "Nombre de la Convocatoria"] = nombre0 + " (en español)"
+    df2.loc[0, V[2]] = "checked"                               # y en Airtable ya la verificaron
+    nombre1 = str(df.loc[1, "Nombre de la Convocatoria"]).strip()
+    df2 = df2.drop(index=1)                                     # la fila 1 se borró en Airtable
+    prev = MG.revisar_actualizacion(df2, almacen)
+    assert prev["renombradas"] == 1 and prev["nuevas"] == 0
+    assert [i["datos"]["Nombre de la Convocatoria"] for i in prev["ya_no_estan"]] == [nombre1]
+    res, _ = MG.actualizar(df2, almacen)
+    assert res["renombradas"] == 1 and res["nuevas"] == 0 and len(almacen.items()) == total
+    misma = almacen.item(orig["id"])
+    assert misma["datos"]["Nombre de la Convocatoria"] == nombre0 + " (en español)" and misma["estado"] == "Aprobada"
+    sobra = MG.revisar_actualizacion(df2, almacen)["ya_no_estan"]
+    estado = sobra[0]["estado"]
+    assert len(sobra) == 1 and almacen.item(sobra[0]["id"])["estado"] != "Descartada"  # no se retira sola
+    MG.retirar(almacen, sobra, "Natalia")
+    ret = almacen.item(sobra[0]["id"])
+    assert ret["estado"] == "Descartada" and ret["meta"]["estado_anterior"] == estado
+    assert F.restaurar(almacen, ret, "Natalia") == estado                             # y se puede restaurar
+    assert MG.actualizar(df2, almacen)[0]["actualizadas"] == 0                         # cargarlo otra vez no cambia nada

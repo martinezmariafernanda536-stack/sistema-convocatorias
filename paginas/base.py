@@ -181,6 +181,8 @@ if YO["rol"] == "admin":
                 "- Las que **ya están y nadie ha tocado aquí** se actualizan con lo que cambió en Airtable.\n"
                 "- Las que **ya se editaron, revisaron, aprobaron o descartaron aquí** no se tocan: manda lo del sistema.\n"
                 "- Si una fila es la misma convocatoria del mismo año que otra ya registrada, no se duplica.\n"
+                "- Si en Airtable le **cambiaron el nombre** a una convocatoria (mismo enlace), se actualiza la que ya estaba.\n"
+                "- Las que **ya no están en Airtable** no se borran solas: se listan y tú decides si se retiran.\n"
                 "- Los actores nuevos se agregan al catálogo.")
     archivo = st.file_uploader("Export de Airtable (CSV o Excel)", type=["csv", "xlsx"], key="air_csv")
     todo_rev = st.checkbox("Enviar las nuevas a Revisar convocatorias", value=True,
@@ -202,13 +204,42 @@ if YO["rol"] == "admin":
             p2.metric("Nuevas (se agregan)", prev["nuevas"])
             p3.metric("Ya están (se actualizan si cambiaron)", prev["se_pueden_actualizar"])
             p4.metric("Editadas aquí (no se tocan)", prev["editadas_aqui"] + prev["iguales_a_otra"])
+            if prev.get("renombradas"):
+                st.caption(f"De las que ya están, {prev['renombradas']} tienen otro nombre en Airtable: se actualizan "
+                           "con el nombre nuevo (no se duplican).")
+            sobran = prev.get("ya_no_estan") or []
+            if sobran:
+                with st.container(border=True):
+                    st.markdown(f"**{len(sobran)} convocatorias están en el sistema pero ya no en este export de Airtable.** "
+                                "Puede que se borraran en Airtable, o que les cambiaran el nombre y la fecha de registro "
+                                "y ahora estén como otra fila (entonces aquí quedarían repetidas). Marca las que quieras "
+                                "retirar; las demás se quedan como están.")
+                    st.caption("Si el archivo es solo una parte de Airtable (una vista filtrada), no retires nada. Lo que "
+                               "retires queda en Revisar convocatorias → «Descartadas y anuladas», y se puede restaurar.")
+                    t_sob = pd.DataFrame([{"Retirar": False, "Convocatoria": i["datos"].get("Nombre de la Convocatoria", ""),
+                                           "Fecha de registro": i["datos"].get("Fecha de Registro", ""),
+                                           "Dónde está": "Base" if i["estado"] == "Aprobada" else i["estado"],
+                                           "Página": i["datos"].get("Cómo aplicar") if str(i["datos"].get("Cómo aplicar", "")).startswith("http") else None,
+                                           "id": i["id"]} for i in sobran])
+                    ed_sob = st.data_editor(t_sob, hide_index=True, width="stretch", key="air_sobran",
+                                            disabled=[c for c in t_sob.columns if c != "Retirar"], column_order=[c for c in t_sob.columns if c != "id"],
+                                            column_config={"Página": st.column_config.LinkColumn("Página", display_text="Abrir ↗"),
+                                                           "Convocatoria": st.column_config.TextColumn(width="large")})
+                    marcadas = set(ed_sob.loc[ed_sob["Retirar"], "id"])
+                    if st.button(f"Retirar las marcadas ({len(marcadas)})", disabled=not marcadas, key="air_retirar"):
+                        n_ret = MG.retirar(A, [i for i in sobran if i["id"] in marcadas], YO["nombre"])
+                        st.cache_data.clear()
+                        st.session_state["aviso_base"] = f"{n_ret} convocatorias retiradas (se pueden restaurar desde «Descartadas y anuladas»)."
+                        ui.recargar()
             if st.button("Aplicar la actualización", type="primary", icon=":material/sync:"):
                 from analitica.datos import cargar_tabla_tipos
                 tipos = {k: v[0] for k, v in cargar_tabla_tipos().items() if v[1] == "Tabla"}
                 with st.spinner("Actualizando…"):
                     res, det = MG.actualizar(df_air, A, tipos_corregidos=tipos, todo_a_revision=todo_rev)
                 st.success(f"Listo: {res['nuevas']} nuevas ({res['a_la_base']} a la base, {res['a_revisar']} a Revisar "
-                           f"convocatorias) · {res['actualizadas']} actualizadas · {res['sin_cambios']} sin cambios · "
+                           f"convocatorias) · {res['actualizadas']} actualizadas"
+                           + (f" ({res['renombradas']} con nombre nuevo)" if res.get("renombradas") else "")
+                           + f" · {res['sin_cambios']} sin cambios · "
                            f"{res['editadas_aqui'] + res['iguales_a_otra']} no se tocaron · "
                            f"{res['actores_nuevos']} actores nuevos.")
                 if len(det):
