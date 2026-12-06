@@ -1386,7 +1386,7 @@ def externo_reiniciar():
 
 
 # ---------------------------------------------------------------------------
-VERSION = "2026-11-23p"  # la pantalla de búsqueda la compara para avisar si faltan archivos por actualizar
+VERSION = "2026-12-06a"  # la pantalla de búsqueda la compara para avisar si faltan archivos por actualizar
 
 
 class _Argumentos(argparse.ArgumentParser):

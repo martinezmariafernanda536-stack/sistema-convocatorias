@@ -1,9 +1,9 @@
 {
- "version": "2026-11-23p",
+ "version": "2026-12-06a",
  "archivos": {
   "app.py": "a1fa61b8ed7b",
   "componentes.py": "c770b491e08a",
-  "mapeo.py": "486835ead93c",
+  "mapeo.py": "b52778c5a38f",
   "tareas.py": "315e14837660",
   "ui.py": "b3106ad8e671",
   "motor/__init__.py": "da39a3ee5e6b",
@@ -22,7 +22,7 @@
   "calidad/dominios.py": "1794cfd0030c",
   "calidad/entrada.py": "c539b70fe1c3",
   "calidad/exportacion.py": "69e0d68a2f7d",
-  "calidad/migracion.py": "de57adafcf37",
+  "calidad/migracion.py": "b4776c161555",
   "calidad/reglas.py": "75fb539486f9",
   "bandeja/__init__.py": "da39a3ee5e6b",
   "bandeja/almacen.py": "58f1665ed870",
@@ -35,11 +35,11 @@
   "analitica/informe.py": "216ef63dfc96",
   "analitica/informe_pdf.py": "af4b57d07688",
   "paginas/bandeja.py": "b2985d7c7cd8",
-  "paginas/base.py": "5148019edead",
+  "paginas/base.py": "daaaf3177918",
   "paginas/cuenta.py": "a96901199ea8",
   "paginas/guia.py": "2bedf66a12c7",
-  "paginas/inicio.py": "c693c6bdc9ca",
-  "paginas/mapeo.py": "704f836fd268",
+  "paginas/inicio.py": "452be9ea281e",
+  "paginas/mapeo.py": "d31fb0a80439",
   "paginas/tablero.py": "94e6c3556c39",
   "paginas/usuarios.py": "eb7f67680671"
  }
