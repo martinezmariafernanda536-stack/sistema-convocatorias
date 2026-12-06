@@ -263,6 +263,15 @@ _GENERICOS = [
     "coverage", "seleccion", "selection", "terminos", "terms", "reglamento", "politica", "aviso", "noticias", "news",
     "tambien te puede", "te puede interesar", "related", "conoce mas", "mas informacion", "more information",
 ]
+# partes de una misma convocatoria, que no son convocatorias aparte: «La durée de la bourse», «Comment candidater»,
+# «Duración de la beca», «Amount of the grant»… (solo si el título empieza así)
+_PARTE_DE_CONVOCATORIA = re.compile(
+    r"^(la |el |le |les |the |los |las )?(duracion|duration|duree|montant|monto|cuantia|amount|valor de|value of|"
+    r"comment (candidater|postuler)|dossier de candidature|calendrier|dates cles|key dates|plazos?|condiciones|"
+    r"conditions|obligaciones|obligations|procedimiento|procedure|informacion para|information for|guidelines|"
+    r"directrices|lineamientos|quien(es)? puede|who can|qui peut|beneficiari|avantages|ventajas)\b")
+# anclas que la página genera al azar en cada visita (#collapse-1df5a23ab9…): no sirven para reconocer la misma sección
+_ANCLA_AL_AZAR = re.compile(r"[0-9a-f]{12,}|\d{6,}|[0-9a-f]{8}-[0-9a-f]{4}-", re.I)
 _CONTEXTO = ["fecha", "fechas", "calendario", "plazo", "plazos", "periodo", "periodos", "convocatoria", "deadline", "deadlines",
              "important dates", "timeline", "proceso", "how to apply", "como aplicar", "como solicitar"]
 
@@ -279,7 +288,8 @@ def _slug(t):
 
 
 def _es_generico(titulo_norm):
-    return any(titulo_norm.startswith(g) or f" {g}" in titulo_norm[:25] for g in _GENERICOS)
+    return (any(titulo_norm.startswith(g) or f" {g}" in titulo_norm[:25] for g in _GENERICOS)
+            or bool(_PARTE_DE_CONVOCATORIA.match(titulo_norm)))
 
 
 def _hermanos_elementos(encabezado):
@@ -323,12 +333,15 @@ def secciones(html, url, terminos, minimo=2):
             return
         if not (6 <= len(titulo) <= 160) or len(texto) < 120 or tn in vistas or _es_generico(tn):
             return
+        if titulo.startswith("¿") or titulo.rstrip(" .").endswith("?"):  # preguntas frecuentes, no convocatorias
+            return
         if not tx.alguno(tn, terminos):  # el título debe nombrar una convocatoria (beca, grant, premio…)
             return
         vistas.add(tn)
         if ancla:
             anclas.add(ancla)
-        salida.append((titulo, ancla or _slug(titulo), contenido_html))
+        estable = ancla if ancla and not _ANCLA_AL_AZAR.search(ancla) else _slug(titulo)
+        salida.append((titulo, estable or _slug(titulo), contenido_html))
 
     # 1. desplegables y pestañas: un botón o enlace que abre un panel con id
     for disparador in sopa.find_all(lambda e: e.has_attr("aria-controls") or e.has_attr("data-bs-target")
@@ -419,3 +432,49 @@ def html_de_seccion(titulo, contenido_html, contexto="", lang=""):
     extra = f"<div><h2>Información general de la página</h2><p>{escape(contexto)}</p></div>" if contexto else ""
     return (f"<html lang='{escape(lang)}'><head><title>{escape(titulo)}</title></head>"
             f"<body><h1>{escape(titulo)}</h1>{contenido_html}{extra}</body></html>")
+
+
+# --- páginas enlazadas con fechas, bases o términos -------------------------------
+# A veces la fecha límite, el monto o los requisitos no están en la página de la convocatoria sino en otra enlazada
+# («Calendario», «Bases», «Cómo postular», un PDF con los términos de referencia). Se guardan esos enlaces (sin abrirlos)
+# para leerlos solo si a la convocatoria le falta información.
+_INFO_ENLACE = re.compile(
+    r"\b(fechas?|calendario|cronograma|plazos?|bases|t[eé]rminos de referencia|reglamento|lineamientos|"
+    r"gu[ií]a (del|de la|para)|c[oó]mo (postular|aplicar|solicitar|participar)|requisitos|"
+    r"deadlines?|dates|timeline|how to apply|application (guide|guidelines|process|procedure)|guidelines|"
+    r"call (document|text|for proposals)|terms of reference|eligibility|requirements|"
+    r"calendrier|comment (candidater|postuler)|modalit[eé]s|r[eè]glement|appel [aà] (projets|candidatures)|"
+    r"prazos?|edital|regulamento|ausschreibung|bewerbung|fristen)\b", re.I)
+_NO_SEGUIR = re.compile(r"login|log-in|sign-?in|sign-?up|register|registro|account|cuenta|mi-?perfil|cart|"
+                        r"\.(jpg|jpeg|png|gif|zip|docx?|xlsx?|pptx?|mp4)(\?|$)", re.I)
+_ENLACE_A = re.compile(r"<a\b[^>]*?href\s*=\s*[\"']([^\"'#][^\"']*)[\"'][^>]*>(.*?)</a>", re.I | re.S)
+
+
+def enlaces_de_informacion(html, url, maximo=3):
+    """[(texto, url)] de los enlaces del mismo sitio que parecen llevar a fechas, bases, requisitos o un PDF de la
+    convocatoria. No abre nada: es una lectura rápida del HTML."""
+    base = dominio_base(url)
+    propia = url.split("#")[0].rstrip("/")
+    puntajes, vistos = [], set()
+    for href, interior in _ENLACE_A.findall(html or "")[:1500]:
+        href = href.strip()
+        if href.startswith(("mailto:", "tel:", "javascript:")):
+            continue
+        destino = urldefrag(urljoin(url, href))[0]
+        if not destino.startswith("http") or destino.rstrip("/") == propia or destino in vistos:
+            continue
+        host = dominio_base(destino)
+        if not (host == base or host.endswith("." + base) or base.endswith("." + host)) or _NO_SEGUIR.search(destino):
+            continue
+        texto = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", interior)).strip()
+        ruta = urlparse(destino).path.replace("-", " ").replace("_", " ")
+        pdf = urlparse(destino).path.lower().endswith(".pdf")
+        en_texto, en_ruta = _INFO_ENLACE.search(texto), _INFO_ENLACE.search(ruta)
+        if not (en_texto or en_ruta or (pdf and texto)):
+            continue
+        vistos.add(destino)
+        puntos = (3 if en_texto else 0) + (1 if en_ruta else 0) + (2 if pdf else 0)
+        puntajes.append((puntos, len(puntajes), texto[:100] or ruta[-60:], destino))
+    puntajes.sort(key=lambda x: (-x[0], x[1]))
+    return [(t, u) for _, _, t, u in puntajes[:maximo]]
+

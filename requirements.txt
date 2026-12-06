@@ -16,3 +16,4 @@ matplotlib>=3.8
 pytest>=7.0
 huggingface_hub>=0.26
 cryptography>=42
+pypdf>=4.0          # leer las bases y términos de referencia en PDF

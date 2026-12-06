@@ -32,6 +32,8 @@ def entorno(tmp_path, monkeypatch):
     ws["A2"], ws["B2"] = "https://web.icetex.gov.co/es/becas-exterior", "Sí"
     wb.save(cfg)
     monkeypatch.setattr(programa, "RAIZ", tmp_path)
+    monkeypatch.setattr(programa, "ALMACEN", None)  # cada prueba con su propia base e historial
+    monkeypatch.setenv("MAPEO_HISTORIAL", str(tmp_path / "datos" / "historial.json"))
     monkeypatch.setenv("BASE_DATOS", str(tmp_path / "base.db"))
     monkeypatch.setenv("SIN_BASE_INICIAL", "1")
     monkeypatch.delenv("HF_DATASET_REPO", raising=False)
@@ -1029,3 +1031,124 @@ def test_gemini_saturado_a_ratos_no_alarga_la_busqueda(monkeypatch):
     with pytest.raises(X.ErrorGemini):
         X._pedir({}, "k", X.MODELO_POR_DEFECTO, 30, False)
     assert reloj["t"] < 90 and len(pedidos) <= 6
+
+
+def test_secciones_con_anclas_al_azar_preguntas_y_partes_de_una_convocatoria():
+    """Las anclas que la página cambia en cada visita se reemplazan por una fija; las preguntas frecuentes y las partes
+    de una misma convocatoria («La durée de la bourse», «Comment candidater») no se toman como convocatorias aparte."""
+    from motor import extraer, config as C
+    terminos = C.cargar().palabras_de(["Beca", "Subvención", "Cooperación técnica", "Premio"])
+    relleno = "<p>" + "Información de la convocatoria, requisitos, beneficios y fechas. " * 4 + "</p>"
+
+    def acordeon(h1, h2):
+        return (f"<html><body><button aria-controls='collapse-{h1}'>Latsis University Prize</button>"
+                f"<div id='collapse-{h1}'>{relleno}</div><button aria-controls='collapse-{h2}'>Ville de Lausanne Prize</button>"
+                f"<div id='collapse-{h2}'>{relleno}</div></body></html>")
+    a = extraer.secciones(acordeon("1df5a23ab9058f0f79a7b9b94667674c", "d257ee670a7697bd2ced53aa065babfd"), "https://x.ch/p", terminos)
+    b = extraer.secciones(acordeon("8043c59015e6a06c4b42bb3714358dc6", "3e422248d4e0ab0967941193d4df09b9"), "https://x.ch/p", terminos)
+    assert [x[1] for x in a] == [x[1] for x in b] == ["latsis-university-prize", "ville-de-lausanne-prize"]
+    faq = ("<html><body>" + "".join(f"<h3>{t}</h3>{relleno}" for t in (
+        "What are typical grant amounts?", "¿Puedo pedir una beca si ya tengo otra?", "Do you provide general support grants?"))
+        + "</body></html>")
+    assert extraer.secciones(faq, "https://tinker.org/faq", terminos) == []
+    eiffel = ("<html><body><h1>Bourse France Excellence Eiffel</h1>" + "".join(f"<h2>{t}</h2>{relleno}" for t in (
+        "La durée de la bourse", "Montant de la bourse", "Comment candidater à la bourse Eiffel")) + "</body></html>")
+    assert extraer.secciones(eiffel, "https://campusfrance.org/eiffel", terminos) == []   # es una sola convocatoria
+    tec = (RAIZ / "pruebas" / "paginas" / "tec_pestanas.html").read_text(encoding="utf-8")
+    assert len(extraer.secciones(tec, "https://tec.mx/es/profesional/becas", terminos)) == 2  # las de verdad siguen
+
+
+def test_enlaces_de_informacion_y_pdf(tmp_path):
+    from motor import extraer
+    from motor.red import _texto_de_pdf
+    html = ("<p>Beca</p><a href='/bourse/calendrier'>Calendrier de la campagne</a> <a href='docs/Bases_2027.pdf'>Bases (PDF)</a>"
+            "<a href='https://otro.org/fechas'>fechas</a><a href='/login'>Fechas</a><a href='#tab'>fechas</a>"
+            "<a href='/noticias'>Noticias</a>")
+    enl = extraer.enlaces_de_informacion(html, "https://www.campusfrance.org/fr/eiffel")
+    assert [u for _, u in enl] == ["https://www.campusfrance.org/fr/docs/Bases_2027.pdf", "https://www.campusfrance.org/bourse/calendrier"]
+    from fpdf import FPDF
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.set_font("Helvetica", size=12)
+    pdf.cell(0, 10, "Deadline for applications: 15 March 2027. Monthly stipend of 1,200 EUR.")
+    texto = _texto_de_pdf(bytes(pdf.output()))
+    assert "15 March 2027" in texto and "1,200 EUR" in texto
+
+
+def test_lee_las_paginas_enlazadas_cuando_falta_la_fecha(entorno, tmp_path, monkeypatch):
+    """Si la página de la convocatoria no trae la fecha o el monto, la misma consulta a Gemini recibe también el texto de
+    su página enlazada (calendario, bases); las que ya traen todo no abren nada más."""
+    import json as _json
+    from motor import externo as EX, extraer
+    base = _json.load(open(RAIZ / "pruebas" / "gemini_completar.json"))
+    prompts = []
+
+    def llamar(prompt, clave, modelo, espera=None, buscar_en_google=True):
+        prompts.append(prompt)
+        return base["candidates"][0]["content"]["parts"][0]["text"], []
+    original = extraer.enlaces_de_informacion
+    monkeypatch.setattr(extraer, "enlaces_de_informacion", lambda html, url, maximo=3: (
+        [("Calendario de la convocatoria", "https://kolumbien.ahk.de/es/formacion/becas/calendario-liderazgo")]
+        if "liderazgo-ejemplo" in url else original(html, url, maximo)))
+    monkeypatch.setenv("MAPEO_GEMINI_PRUEBA_COMPLETAR", "si")
+    monkeypatch.setattr(EX, "llamar", llamar)
+    correr("mapear", "--config", str(entorno), "--prueba", str(PAGINAS), "--hoy", HOY)
+    con = [p for p in prompts if "liderazgo-ejemplo" in p]
+    assert con and "15 de marzo de 2027" in con[0] and "página enlazada «Calendario de la convocatoria»" in con[0]
+    assert not any("calendario-liderazgo" in p for p in prompts if "liderazgo-ejemplo" not in p)
+
+
+def test_las_que_ya_estan_se_reconocen_sin_gastar_gemini(entorno, tmp_path, monkeypatch):
+    """Una revisión completa vuelve a encontrar las convocatorias que ya están en el sistema: se reconocen por su página
+    y su título original, sin consultar a Gemini, y no cuentan como «consultas sin resultado»."""
+    import json as _json
+    from motor import externo as EX
+    base = _json.load(open(RAIZ / "pruebas" / "gemini_completar.json"))
+    prompts = []
+
+    def llamar(prompt, clave, modelo, espera=None, buscar_en_google=True):
+        prompts.append(prompt)
+        return base["candidates"][0]["content"]["parts"][0]["text"], []
+    monkeypatch.setenv("MAPEO_GEMINI_PRUEBA_COMPLETAR", "si")
+    monkeypatch.setattr(EX, "llamar", llamar)
+    correr("mapear", "--config", str(entorno), "--prueba", str(PAGINAS), "--hoy", HOY, "--grupo", "Universidades y centros de investigación")
+    assert any("utrecht-excellence-scholarships" in p for p in prompts)
+    prompts.clear()
+    ruta = correr("mapear", "--config", str(entorno), "--prueba", str(PAGINAS), "--hoy", HOY, "--completo",
+                  "--grupo", "Universidades y centros de investigación")
+    assert not any("utrecht-excellence-scholarships" in p for p in prompts)
+    rev = pd.read_excel(ruta, sheet_name="Revisión", dtype=str).fillna("")
+    fila = rev[rev["Cómo aplicar"].str.endswith("utrecht-excellence-scholarships")]
+    assert list(fila["[Sistema] Resultado"]) == ["Ya registrada este año"]
+
+
+def test_tablero_no_confunde_ediciones_nuevas():
+    """Solo cuenta como edición nueva algo con fecha posterior y de la misma convocatoria (misma página, o mismo sitio y
+    casi el mismo nombre sin contar el año); se dice dónde quedó. Una página general sin fecha o una convocatoria con un
+    nombre parecido de otro oferente no cuentan."""
+    hoy = date(2026, 12, 6)
+    base = [
+        {"Nombre de la Convocatoria": "Becas de la Fundación Carolina 2026 - 2027", "Fecha Límite de Aplicación": "2/3/2026",
+         "Cómo aplicar": "https://www.fundacioncarolina.es/convocatoria-de-becas-2026-2027/"},
+        {"Nombre de la Convocatoria": "Energy Catalyst Round 11: financiación internacional para innovación en energía limpia",
+         "Fecha Límite de Aplicación": "25/3/2026", "Cómo aplicar": "https://energycatalyst.ukri.org/news/round-11/"},
+        {"Nombre de la Convocatoria": "Premios de la FAO", "Fecha Límite de Aplicación": "15/2/2026",
+         "Cómo aplicar": "https://www.fao.org/awards/es"},
+    ]
+    items = [
+        {"estado": "Por completar", "ingreso": "2026-11-26", "origen": "Mapeo automático",
+         "datos": {"Nombre de la Convocatoria": "Becas Fundación Carolina (Becas Fundación Carolina)",
+                   "Cómo aplicar": "https://www.fundacioncarolina.es/becas/"}},                  # sin fecha: no prueba nada
+        {"estado": "Por completar", "ingreso": "2026-11-26", "origen": "Mapeo automático",
+         "datos": {"Nombre de la Convocatoria": "Financiación para la Innovación (Innovation Funding)",
+                   "Fecha Límite de Aplicación": "1/3/2027", "Cómo aplicar": "https://www.adaptation-fund.org/innovation"}},
+        {"estado": "Por completar", "ingreso": "2026-11-23", "origen": "Mapeo automático · nueva edición",
+         "datos": {"Nombre de la Convocatoria": "Premios de la FAO (FAO Awards)", "Fecha Límite de Aplicación": "31/12/2026",
+                   "Cómo aplicar": "https://www.fao.org/awards/en"}},
+    ]
+    tab = {f["Convocatoria"].split()[0] + f["Convocatoria"].split()[-1]: f for f in programa.estado_seguimiento(base, items, {}, hoy)}
+    assert tab["Becas2027"]["Estado"] != "Edición nueva ya en el sistema"
+    assert tab["Energylimpia"]["Estado"] != "Edición nueva ya en el sistema"
+    fao = tab["PremiosFAO"]
+    assert fao["Estado"] == "Edición nueva ya en el sistema"
+    assert fao["Dónde está la edición nueva"] == "En Revisar convocatorias (por completar)" and "31/12/2026" in fao["Edición nueva"]

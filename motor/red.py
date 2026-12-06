@@ -111,3 +111,52 @@ class Lector:
                 return Respuesta(final, estado, html)
         except Exception as e:  # noqa: BLE001 - cualquier fallo del navegador se reporta
             return Respuesta(url, 0, error=f"Navegador: {str(e)[:150]}")
+
+    # -- texto de una página enlazada o de un PDF (fechas, bases, términos) -------------------
+    def leer_texto(self, url, maximo=6000):
+        """Texto legible de una página web o de un PDF ('' si no se puede). Respeta robots.txt y la pausa por sitio."""
+        if self.mapa_prueba is not None:
+            archivo = self.mapa_prueba.get(url) or self.mapa_prueba.get(url.rstrip("/"))
+            if not archivo:
+                return ""
+            contenido = (self.carpeta_prueba / archivo).read_text(encoding="utf-8")
+            return (contenido if archivo.endswith(".txt") else _texto_de_html(contenido))[:maximo]
+        if not self._permitido(url):
+            return ""
+        self._esperar_turno(url)
+        try:
+            r = self.sesion.get(url, timeout=min(self.espera, 10), allow_redirects=True, stream=True)
+            if r.status_code != 200:
+                return ""
+            tipo = r.headers.get("Content-Type", "").lower()
+            datos = r.raw.read(8_000_000, decode_content=True)  # un PDF muy grande no se lee entero
+        except (requests.RequestException, OSError):
+            return ""
+        if "pdf" in tipo or urlparse(url).path.lower().endswith(".pdf") or datos[:5] == b"%PDF-":
+            return _texto_de_pdf(datos)[:maximo]
+        if "html" in tipo or "text" in tipo:
+            return _texto_de_html(datos.decode(r.encoding or "utf-8", errors="ignore"))[:maximo]
+        return ""
+
+
+def _texto_de_html(html):
+    from .extraer import _sopa, _texto_visible
+    sopa = _sopa(html)
+    for t in sopa(["nav", "header", "footer"]):
+        t.decompose()
+    return _texto_visible(sopa)
+
+
+def _texto_de_pdf(datos, paginas=12):
+    """Texto de las primeras páginas de un PDF (las bases suelen traer fechas y montos al comienzo)."""
+    try:
+        import io
+        from pypdf import PdfReader
+        lector = PdfReader(io.BytesIO(datos))
+        partes = []
+        for pagina in lector.pages[:paginas]:
+            partes.append(pagina.extract_text() or "")
+        import re
+        return re.sub(r"\s+", " ", " ".join(partes)).strip()
+    except Exception:  # noqa: BLE001 - sin pypdf o un PDF dañado: simplemente no se usa
+        return ""

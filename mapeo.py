@@ -25,10 +25,11 @@ Opciones generales:
 """
 import argparse
 import re
+import time
 import logging
 import shutil
 import sys
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -305,25 +306,47 @@ def estado_seguimiento(base, items, seguidas, hoy):
 
     base: filas aprobadas; items: todo lo que hay en el sistema (para ver si ya llegó la edición nueva);
     seguidas: {url: fecha de la última revisión} del historial. Devuelve una lista de diccionarios."""
-    from rapidfuzz import fuzz, process
+    from rapidfuzz import fuzz
     from calidad.reglas import fecha as _fecha, variantes_nombre
     import unicodedata
     meses = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre",
              "noviembre", "diciembre"]
     norm = lambda t: " ".join("".join(c for c in unicodedata.normalize("NFD", str(t or "").lower())  # noqa: E731
                                       if unicodedata.category(c) != "Mn").split())
-    vigentes, urls_vigentes = [], set()  # ediciones de este ciclo: abiertas o llegadas en los últimos 10 meses
-    limite = (hoy - pd.Timedelta(days=300)).isoformat()
+    # posibles ediciones nuevas: lo que hay en el sistema (menos lo descartado) con una fecha límite propia. Lo que no
+    # tiene fecha (una página general «Becas Fundación Carolina» en Por completar) no prueba que la edición nueva salió.
+    sin_anios = lambda t: " ".join(re.sub(r"(?<!\d)(19|20)\d\d(?!\d)", " ", norm(t)).replace(" - ", " ").split())  # noqa: E731
+    pagina = lambda u: re.sub(r"^https?://(www\.)?", "", str(u or "").split("#")[0]).rstrip("/").lower()  # noqa: E731
+    donde = {"Por revisar": "En Revisar convocatorias (por revisar)", "Por completar": "En Revisar convocatorias (por completar)",
+             "Aprobada": "En la base", "Actor pendiente de crear": "En Revisar convocatorias (actor por crear)"}
+    candidatas = []
     for i in items:
         if i.get("estado") == "Descartada":
             continue
         d = i["datos"]
         cierre = _fecha(d.get("Fecha Límite de Aplicación"))
-        if (cierre and cierre >= hoy) or (not cierre and str(i.get("ingreso", ""))[:10] >= limite and
-                                          not str(i.get("origen", "")).startswith("Migración")):
-            vigentes.extend(norm(v) for v in variantes_nombre(d.get("Nombre de la Convocatoria", "")))
-            urls_vigentes.add(url_de(d.get("Cómo aplicar")))
-    vigentes = [v for v in vigentes if v]
+        if not cierre:
+            continue
+        u = url_de(d.get("Cómo aplicar"))
+        candidatas.append((i, cierre, pagina(u), extraer.dominio_base(u),
+                           {sin_anios(v) for v in variantes_nombre(d.get("Nombre de la Convocatoria", "")) if sin_anios(v)}))
+
+    def edicion_nueva(d, url, cierre_anterior):
+        """La edición nueva de esta convocatoria, si ya está en el sistema: con una fecha límite posterior y la misma
+        página, o el mismo sitio y casi el mismo nombre (sin contar el año), o un nombre prácticamente igual."""
+        propias = {sin_anios(v) for v in variantes_nombre(d.get("Nombre de la Convocatoria", "")) if sin_anios(v)}
+        paginas = {pagina(url), pagina(url_de(d.get("Cómo aplicar")))} - {""}
+        sitio = extraer.dominio_base(url)
+        mejor = None
+        for i, cierre, pag, dom, nombres in candidatas:
+            if i["datos"] is d or (d.get("_id") and i.get("id") == d.get("_id")) or \
+                    cierre <= (cierre_anterior or hoy - timedelta(days=1)):
+                continue
+            parecido = max((fuzz.token_sort_ratio(a, b) for a in propias for b in nombres), default=0)
+            if (pag and pag in paginas and parecido >= 60) or (dom and dom == sitio and parecido >= 90) or parecido >= 95:
+                if mejor is None or cierre < mejor[1]:
+                    mejor = (i, cierre)
+        return mejor[0] if mejor else None
     salida = []
     seg = _seguibles(base, hoy)
     for d in base or []:
@@ -337,7 +360,8 @@ def estado_seguimiento(base, items, seguidas, hoy):
         if cierre and cierre >= hoy:
             continue  # sigue abierta: es la edición vigente
         fila = {"Convocatoria": nombre, "Oferente": d.get("Nombre de la Fuente", ""), "Cierre anterior":
-                d.get("Fecha Límite de Aplicación", ""), "Página oficial": url}
+                d.get("Fecha Límite de Aplicación", ""), "Página oficial": url, "Edición nueva": "",
+                "Dónde está la edición nueva": ""}
         if url not in seg:
             fila |= {"Estado": "Sin página oficial para seguirla", "Mes de cierre anterior": "", "Última revisión": "",
                      "Página oficial": url_de(d.get("Cómo aplicar")) or str(d.get("Cómo aplicar") or "")[:120]}
@@ -346,13 +370,14 @@ def estado_seguimiento(base, items, seguidas, hoy):
         faltan = seg[url][0]
         ref = cierre or _fecha(d.get("Fecha de Registro"))
         fila["Mes de cierre anterior"] = meses[ref.month - 1] if ref else ""
-        ya = url in urls_vigentes or any(
-            process.extractOne(norm(v), vigentes, scorer=fuzz.token_set_ratio, score_cutoff=92)
-            for v in variantes_nombre(nombre) if norm(v) and vigentes)
+        ya = edicion_nueva(d, url, cierre)
         cuando = seguidas.get(url, "")
         fila["Última revisión"] = cuando
         if ya:
             fila["Estado"] = "Edición nueva ya en el sistema"
+            fila["Edición nueva"] = (f"{ya['datos'].get('Nombre de la Convocatoria', '')[:100]} · cierra "
+                                     f"{ya['datos'].get('Fecha Límite de Aplicación', '')}")
+            fila["Dónde está la edición nueva"] = donde.get(ya.get("estado"), ya.get("estado", ""))
         elif cuando:
             fila["Estado"] = "Revisada: aún sin edición nueva"
         elif TEMPORADA[0] <= faltan <= TEMPORADA[1]:
@@ -403,6 +428,7 @@ def revisar_fuente(fuente, cfg, args, icetex, duplicados, conocidas=frozenset(),
         fila = salidas.fila_airtable(datos, r.url, fuente, pagina, cfg, elig, en_icetex, dup, hoy)
         fila["_texto"] = datos.get("texto_pagina", "")
         fila["_enlace"] = url
+        fila["_enlaces_info"] = extraer.enlaces_de_informacion(r.html, r.url)  # se abren solo si falta información
         if seccion_de:
             fila["[Sistema] Página donde se encontró"] = f"{seccion_de} (sección de una página con varias convocatorias)"
         motivo = ("Está en ICETEX: " + en_icetex[1] if en_icetex[0] else
@@ -736,6 +762,9 @@ def mapear(cfg, args):
     # 3. completar (traducir con Gemini) y guardar solo lo que quede completo, hasta llegar a la meta
     consultas, motivo_fin, no_conv = 0, "", {}
     sin_exito, ultimo_conteo, sin_consultar = 0, 0, 0
+    ya_en_el_sistema = _ya_en_el_sistema(hoy)
+    lector_enlaces, enriquecidas, ya_sin_consultar = None, 0, 0
+    tiempo_enlaces = 0.0  # como mucho 5 minutos por búsqueda leyendo páginas enlazadas: la búsqueda no se alarga
     for k, fila in enumerate(elegidas, 1):
         if DETENER.is_set():
             log.warning("Detenido: lo completado hasta aquí ya quedó guardado.")
@@ -763,6 +792,15 @@ def mapear(cfg, args):
                                 url, fuente_id))
             sin_consultar += 1
             continue
+        if (otra := ya_en_el_sistema.get(_clave_pagina(url, fila.get("Nombre de la Convocatoria")))):
+            # la misma sección de la misma página ya está en el sistema este año: no se gasta una consulta en ella
+            historial.registrar(url, fuente_id, fila, hoy.isoformat())
+            fila["[Sistema] Resultado"] = "Ya registrada este año"
+            CONTEO["duplicadas"] += 1
+            ya_sin_consultar += 1
+            log.info("  Ya registrada este año (no entra, sin consultar a Gemini): %s = %s",
+                     fila["Nombre de la Convocatoria"][:60], otra[:60])
+            continue
         if no_conv.get(fuente_id, 0) >= 3:  # esa fuente solo devuelve menús o páginas generales: no gastar más consultas
             fila["[Sistema] Resultado"] = "Para la próxima búsqueda (su fuente devolvió páginas sin convocatoria)"
             continue
@@ -773,6 +811,17 @@ def mapear(cfg, args):
                                 fila["Nombre de la Convocatoria"], url, fuente_id))
             continue
         intento_gemini = False
+        if (usar_gemini and enriquecidas < 60 and tiempo_enlaces < 300 and fila.get("_enlaces_info")
+                and _le_falta_informacion(fila, hoy)):
+            # la fecha, el monto o las bases suelen estar en una página enlazada o en un PDF: se leen antes de la consulta
+            # (la misma consulta a Gemini recibe todo; no se gasta una consulta más)
+            lector_enlaces = lector_enlaces or crear_lector(cfg, args)
+            t0 = time.time()
+            extra = _texto_de_enlaces(lector_enlaces, fila["_enlaces_info"])
+            tiempo_enlaces += time.time() - t0
+            if extra:
+                fila["_texto"] = str(fila.get("_texto", ""))[:8000] + extra
+                enriquecidas += 1
         if usar_gemini:
             antes = (consultas, sin_exito)
             consultas += 1
@@ -816,6 +865,8 @@ def mapear(cfg, args):
                 if guardada["motivo"] == "duplicada":
                     historial.registrar(url, fuente_id, fila, hoy.isoformat())
                     fila["[Sistema] Resultado"] = "Ya registrada este año"
+                    if usar_gemini:  # ya estaba en el sistema: no es señal de que se acabaron las buenas candidatas
+                        sin_exito = antes[1]
                 else:
                     fila["[Sistema] Resultado"] = "Incompleta o en otro idioma: se completa en una búsqueda con Gemini"
                 continue
@@ -833,6 +884,11 @@ def mapear(cfg, args):
     if sin_consultar:
         log.info("%d candidatas se descartaron sin gastar consultas a Gemini (noticias, ganadores, resultados o ediciones "
                  "pasadas).", sin_consultar)
+    if ya_sin_consultar:
+        log.info("%d candidatas ya estaban en el sistema: se reconocieron sin gastar consultas a Gemini.", ya_sin_consultar)
+    if enriquecidas:
+        log.info("A %d convocatorias les faltaba la fecha o el monto en su página: se leyeron también sus páginas "
+                 "enlazadas (calendario, bases, PDF).", enriquecidas)
     if CONTEO["bandeja"] < meta and not getattr(args, "sin_bandeja", False):
         if usar_gemini and externo.SUSPENDIDO.get("motivo") and not motivo_fin:
             motivo_fin = ("Gemini (Google) no estaba respondiendo; lo que faltó se intenta de nuevo en la próxima búsqueda"
@@ -859,7 +915,7 @@ def mapear(cfg, args):
                      "esta).", n_pend)
     filas = [f for f in pool if f["[Sistema] Resultado"] != "Descartada al leerla"]  # el reporte muestra todo lo encontrado
     for f in pool:
-        for c in ("_texto", "_url", "_enlace", "_fuente", "_veredicto", "_radar"):
+        for c in ("_texto", "_url", "_enlace", "_fuente", "_veredicto", "_radar", "_enlaces_info"):
             f.pop(c, None)
 
     retiradas = historial.retiradas(leidas)
@@ -884,6 +940,67 @@ def mapear(cfg, args):
                  "registradas este año.", enviadas_total, CONTEO["por_completar"], CONTEO["duplicadas"])
         log.info("Reporte de la corrida: %s", ruta.name)
     return ruta
+
+
+_MONTO = re.compile(r"(\d[\d.,\s]*\s?(usd|us\$|eur|€|\$|£|chf|cad|aud|jpy|¥|krw|euros?|d[oó]lares|dollars?|pesos|francs?|"
+                    r"reais|yenes|libras))|((usd|us\$|eur|€|\$|£|chf)\s?\d)|\b(stipend|estipendio|asignaci[oó]n mensual|"
+                    r"allowance|mensualidad|monthly|tuition (fee )?waiver|exenci[oó]n de matr[ií]cula|full(y)? funded|"
+                    r"totalmente financiad)", re.I)
+
+
+def _le_falta_informacion(fila, hoy):
+    """True si en su página no se ve una fecha límite vigente (ni dice que es permanente) o no se ve ningún monto."""
+    from calidad.reglas import fecha as a_fecha
+    cierre = a_fecha(fila.get("Fecha Límite de Aplicación", ""))
+    permanente = str(fila.get("¿La convocatoria es permanente?", "")).lower().startswith("s")
+    return not (permanente or (cierre and cierre >= hoy)) or not _MONTO.search(str(fila.get("_texto", "")))
+
+
+def _texto_de_enlaces(lector, enlaces, maximo=2):
+    """Texto de hasta dos páginas enlazadas (calendario, bases, PDF), para que Gemini lo lea con la convocatoria."""
+    partes = []
+    for texto_a, u in list(enlaces or [])[:maximo]:
+        t = lector.leer_texto(u, 2000)
+        if len(t) > 80:
+            partes.append(f"\n\nInformación de la página enlazada «{texto_a[:80]}» ({u}): {t}")
+    return "".join(partes)
+
+
+def _clave_pagina(url, nombre):
+    """(página sin ancla, título original): reconoce la misma sección de la misma página aunque su ancla cambie."""
+    from motor import texto as tx
+    pagina = re.sub(r"^https?://(www\.)?", "", str(url or "").split("#")[0]).rstrip("/").lower()
+    return pagina, tx.normalizar(str(nombre or ""))
+
+
+def _ya_en_el_sistema(hoy):
+    """{clave de página: nombre} de las convocatorias que ya están en el sistema para esta edición. Solo se usan las que
+    siguen vigentes (abiertas, permanentes o registradas hace menos de un año sin fecha): una edición vencida puede tener
+    una nueva en la misma página y esa sí se lee con Gemini."""
+    from calidad.reglas import fecha as a_fecha
+    try:
+        items = _almacen().items()
+    except Exception:  # noqa: BLE001 - sin base (pruebas sin bandeja): no se reconoce nada de antemano
+        return {}
+    salida = {}
+    for i in items:
+        d = i["datos"]
+        url = str(d.get("Cómo aplicar", ""))
+        if not url.startswith("http"):
+            continue
+        cierre = a_fecha(d.get("Fecha Límite de Aplicación", ""))
+        permanente = str(d.get("¿La convocatoria es permanente?", "")).lower().startswith("s")
+        reciente = str(i.get("ingreso", ""))[:10] >= (hoy - timedelta(days=330)).isoformat()
+        if not ((cierre and cierre >= hoy) or (not cierre and (permanente or reciente))):
+            continue
+        nombre = str(d.get("Nombre de la Convocatoria", ""))
+        variantes = {nombre, nombre.split(" (")[0]}
+        if "(" in nombre and nombre.rstrip().endswith(")"):
+            variantes.add(nombre[nombre.index("(") + 1:nombre.rstrip().rindex(")")])  # el título original
+        for v in variantes:
+            if len(v.strip()) >= 4:
+                salida.setdefault(_clave_pagina(url, v), nombre)
+    return salida
 
 
 def enviar_a_bandeja(cfg, filas, origen="Mapeo automático", guardar_incompletas=True):
@@ -1050,22 +1167,32 @@ def _enviar(cfg, filas, origen, almacen, ya, flujo, guardar_incompletas=True):
     return res
 
 
-def _texto_de_la_pagina(lector, url, terminos=None):
+def _texto_de_la_pagina(lector, url, terminos=None, con_enlaces=False):
     """Texto de la página para Gemini. Si el enlace apunta a una sección (#ancla) de una página con varias
-    convocatorias, solo el texto de esa sección (con la información general de la página)."""
+    convocatorias, solo el texto de esa sección (con la información general de la página). Con con_enlaces, se agrega
+    lo de sus páginas enlazadas con fechas, bases o PDF (para cuando le faltaban esos datos)."""
     from motor import extraer
     import unicodedata
     base_url, _, ancla = str(url).partition("#")
     r = lector.leer(base_url)
     if not r.ok:
         return ""
+    texto, html_propio = None, r.html
     if ancla and terminos:
         for titulo, a, contenido in extraer.secciones(r.html, r.url, terminos):
             if a == ancla:
                 texto = titulo + ". " + extraer._texto_visible(extraer._sopa(contenido))
                 ctx = extraer.contexto_general(r.html, terminos)
-                return unicodedata.normalize("NFC", texto + ("\n\nInformación general de la página: " + ctx if ctx else ""))[:12000]
-    return unicodedata.normalize("NFC", extraer._texto_visible(extraer._sopa(r.html)))[:12000]
+                texto += ("\n\nInformación general de la página: " + ctx if ctx else "")
+                html_propio = contenido
+                break
+    if texto is None:
+        texto = extraer._texto_visible(extraer._sopa(r.html))
+    if con_enlaces:
+        extra = _texto_de_enlaces(lector, extraer.enlaces_de_informacion(html_propio, r.url))
+        if extra:
+            texto = texto[:8000] + extra
+    return unicodedata.normalize("NFC", texto)[:12000]
 
 
 def limpiar_bandeja(almacen, hoy=None):
@@ -1148,7 +1275,10 @@ def completar_pendientes(cfg, args, hoy=None, maximo=None):
         fila["_texto"] = item["meta"].get("texto_pagina", "")
         if not fila["_texto"] and str(fila.get("Cómo aplicar", "")).startswith("http"):
             lector = lector or crear_lector(cfg, args)
-            fila["_texto"] = _texto_de_la_pagina(lector, fila["Cómo aplicar"], cfg.palabras_de(["Beca", "Subvención", "Cooperación técnica", "Premio"]))
+            falta = " ".join(item["meta"].get("faltantes", []))
+            fila["_texto"] = _texto_de_la_pagina(lector, fila["Cómo aplicar"],
+                                                 cfg.palabras_de(["Beca", "Subvención", "Cooperación técnica", "Premio"]),
+                                                 con_enlaces=any(k in falta for k in ("Fecha", "financiamiento", "Requisitos")))
         fila["[Sistema] Estado"] = "Nueva"
         if fila["_texto"]:
             externo.completar_mapeo([fila], cfg, CATALOGOS, hoy, maximo=1)
@@ -1386,7 +1516,7 @@ def externo_reiniciar():
 
 
 # ---------------------------------------------------------------------------
-VERSION = "2026-12-06a"  # la pantalla de búsqueda la compara para avisar si faltan archivos por actualizar
+VERSION = "2026-12-06c"  # la pantalla de búsqueda la compara para avisar si faltan archivos por actualizar
 
 
 class _Argumentos(argparse.ArgumentParser):

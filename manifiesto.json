@@ -1,18 +1,18 @@
 {
- "version": "2026-12-06a",
+ "version": "2026-12-06c",
  "archivos": {
   "app.py": "a1fa61b8ed7b",
   "componentes.py": "c770b491e08a",
-  "mapeo.py": "b52778c5a38f",
+  "mapeo.py": "306f445855ca",
   "tareas.py": "315e14837660",
   "ui.py": "b3106ad8e671",
   "motor/__init__.py": "da39a3ee5e6b",
   "motor/config.py": "65b54d98eb4d",
   "motor/externo.py": "09173f09163b",
-  "motor/extraer.py": "db5476fa28ce",
+  "motor/extraer.py": "400adc55fda7",
   "motor/historial.py": "b89c4b1ce39f",
   "motor/radar.py": "34e0389f5ab3",
-  "motor/red.py": "9823265fbbb8",
+  "motor/red.py": "e371dd7c61a6",
   "motor/reglas.py": "db610f98d522",
   "motor/salidas.py": "77df2640d631",
   "motor/texto.py": "d89cd048cc51",
@@ -39,7 +39,7 @@
   "paginas/cuenta.py": "a96901199ea8",
   "paginas/guia.py": "2bedf66a12c7",
   "paginas/inicio.py": "452be9ea281e",
-  "paginas/mapeo.py": "d31fb0a80439",
+  "paginas/mapeo.py": "87742d7b94b1",
   "paginas/tablero.py": "94e6c3556c39",
   "paginas/usuarios.py": "eb7f67680671"
  }
