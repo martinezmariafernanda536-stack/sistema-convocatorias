@@ -186,7 +186,7 @@ def revisar_version():
     faltan = []
     try:
         import mapeo as programa
-        if getattr(programa, "VERSION", "") < "2026-12-06c":
+        if getattr(programa, "VERSION", "") < "2026-12-06d":
             faltan.append("mapeo.py")
         if importlib.util.find_spec("motor.radar") is None:
             faltan.append("motor/radar.py")
@@ -316,24 +316,6 @@ if por_completar:
                    f"sistema reintenta unas pocas en cada búsqueda (hasta {E.INTENTOS_MAXIMOS} veces cada una). También "
                    "puedes **completarlas a mano** en Revisar convocatorias → pestaña **Por completar**.")
         st.page_link("paginas/bandeja.py", label="Completarlas a mano", icon=":material/edit_note:")
-        if len(por_completar) > 100 and YO["rol"] == "admin":
-            st.warning(f"Hay **{len(por_completar)}** acumuladas de búsquedas anteriores, cuando todo lo encontrado se guardaba "
-                       "aunque no se pudiera completar. Conviene **vaciar la lista**: el sistema las olvida y las vuelve a "
-                       "encontrar en las próximas búsquedas, ahora eligiendo solo las mejores y completándolas antes de "
-                       "guardarlas.")
-            if st.button(f"Vaciar la lista ({len(por_completar)})", type="primary", icon=":material/delete_sweep:",
-                         disabled=OCUPADO):
-                tocadas = [i for i in por_completar if F.tocada_por_persona(i)]
-                borrar = [i for i in por_completar if not F.tocada_por_persona(i)]
-                F.anular(A, borrar, YO["nombre"], "Se vació la lista de por completar")
-                hist = A.leer_archivo("historial_mapeo.json")
-                if hist:
-                    h = json.loads(hist)
-                    for i in borrar:
-                        h.pop(i["datos"].get("Cómo aplicar", ""), None)
-                    A.guardar_archivo("historial_mapeo.json", json.dumps(h, ensure_ascii=False).encode("utf-8"))
-                st.success(f"Se vaciaron {len(borrar)}." + (f" Quedan {len(tocadas)} que alguien ya editó." if tocadas else ""))
-                st.rerun()
         tabla_pc = pd.DataFrame([{"id": i["id"], "Convocatoria": i["datos"].get("Nombre de la Convocatoria", ""),
                                   "Oferente": i["datos"].get("Nombre de la Fuente", ""),
                                   "Qué le falta": "; ".join(f.split(":")[0] for f in i["meta"].get("faltantes", [])) or "—",

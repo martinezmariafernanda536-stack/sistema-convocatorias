@@ -1244,6 +1244,57 @@ def limpiar_bandeja(almacen, hoy=None):
     return duplicadas, devueltas
 
 
+def reparar_descartadas_por_error(almacen, hoy=None):
+    """Devuelve a su estado las convocatorias que un error descartó como «duplicadas» de sí mismas al reintentar las
+    «Por completar» (se comparaban con su propia copia). Solo las que descartó el sistema desde el 22 de noviembre de
+    2026 (lo del 20 era la lista vieja), que nadie tocó después, que no vencieron y que no tienen otra igual en el
+    sistema. Se puede correr las veces que sea: lo ya devuelto no se repite."""
+    from bandeja import flujo
+    from calidad.reglas import IndiceDuplicados, fecha as a_fecha
+    from motor import texto as tx
+    hoy = hoy or date.today()
+    todos = almacen.items()
+    candidatas = []
+    for i in todos:
+        obs = str(i.get("observacion", ""))
+        if i["estado"] != "Descartada" or not obs.startswith("Duplicado: ya estaba registrada este año como «"):
+            continue
+        ultimo = (i.get("historial") or [{}])[-1]
+        if ultimo.get("usuario") != "Sistema" or ultimo.get("accion") != "Descartada":
+            continue  # alguien la tocó después: se respeta
+        if str(ultimo.get("fecha", ""))[:10] < "2026-11-22":
+            continue
+        cierre = a_fecha(i["datos"].get("Fecha Límite de Aplicación", ""))
+        if cierre and cierre < hoy:
+            continue  # ya venció: no vale la pena devolverla
+        otro = tx.normalizar(obs.split("«", 1)[1].rstrip("»"))
+        propio = tx.normalizar(i["datos"].get("Nombre de la Convocatoria", ""))
+        if not otro or not propio or not (propio.startswith(otro[:80]) or otro.startswith(propio[:80])):
+            continue  # descartada por ser copia de otra con otro nombre: era un duplicado de verdad
+        candidatas.append(i)
+    if not candidatas:
+        return 0
+    vigentes = {i["id"]: i["datos"] for i in todos if i["estado"] != "Descartada"}
+    indice = IndiceDuplicados(vigentes.values())
+    devueltas = []
+    for i in candidatas:
+        tipo, _ = indice.buscar(i["datos"])
+        if tipo == "mismo_año":
+            continue  # hay otra igual en el sistema: el descarte era correcto
+        i["estado"] = i["meta"].get("estado_anterior") or "Por completar"
+        i["observacion"] = ""
+        i["meta"]["restaurada_por_error"] = True
+        flujo._evento(i, "Sistema", "Restaurada", "Se había descartado por error como duplicada de sí misma")
+        indice.agregar(i["datos"])
+        devueltas.append(i)
+    if devueltas:
+        with almacen.lote(f"Restauradas {len(devueltas)} convocatorias descartadas por error"):
+            for i in devueltas:
+                almacen.guardar_item(i)
+        log.info("Se devolvieron %d convocatorias que un error había descartado como duplicadas de sí mismas.", len(devueltas))
+    return len(devueltas)
+
+
 def completar_pendientes(cfg, args, hoy=None, maximo=None):
     """Vuelve a intentar las convocatorias «Por completar»: Gemini lee su página y, si quedan en español y completas,
     pasan a la bandeja. Devuelve (pasaron, siguen)."""
@@ -1253,6 +1304,7 @@ def completar_pendientes(cfg, args, hoy=None, maximo=None):
     from motor import externo
     hoy = hoy or getattr(args, "hoy", None) or date.today()
     almacen = _almacen()
+    reparar_descartadas_por_error(almacen, hoy)
     limpiar_bandeja(almacen, hoy)
     forzar = getattr(args, "reintentar_todas", False)
     pendientes = [i for i in almacen.items(entrada.ESTADO) if forzar or i["meta"].get("intentos", 0) < entrada.INTENTOS_MAXIMOS]
@@ -1266,7 +1318,12 @@ def completar_pendientes(cfg, args, hoy=None, maximo=None):
     lector = None
     catalogo, base = almacen.catalogo(), almacen.base()
     from calidad.reglas import IndiceDuplicados
-    indice = IndiceDuplicados(i["datos"] for i in almacen.items())
+    # cada convocatoria se compara con las DEMÁS: almacen.items() devuelve copias nuevas, así que la propia se excluye por
+    # su id (antes se comparaba consigo misma y se descartaba como «duplicada» de sí misma). Las que se descartaron por
+    # ser copias de otra no cuentan: la original sigue en el índice.
+    copias = {i["id"]: i["datos"] for i in almacen.items()
+              if not (i["estado"] == "Descartada" and str(i.get("observacion", "")).startswith("Duplicado:"))}
+    indice = IndiceDuplicados(copias.values())
     pasaron = 0
     for item in pendientes:
         if DETENER.is_set() or externo.SUSPENDIDO["motivo"]:
@@ -1286,7 +1343,7 @@ def completar_pendientes(cfg, args, hoy=None, maximo=None):
                 # Gemini no respondió (saturado, sin cupo): no cuenta como intento; queda igual para la próxima
                 continue
         datos = {k: fila[k] for k in fila if not k.startswith(("_", "[Sistema]"))}
-        tipo, otro = indice.buscar(datos, excluir=item["datos"])
+        tipo, otro = indice.buscar(datos, excluir=copias.get(item["id"]))
         if tipo in ("mismo_año", "nombre_mismo_año"):  # ya traducida, resultó ser una que ya estaba
             flujo.descartar(almacen, item, "Sistema", "Duplicado: ya estaba registrada este año como «"
                             + (otro or {}).get("Nombre de la Convocatoria", "")[:90] + "»")
@@ -1516,7 +1573,7 @@ def externo_reiniciar():
 
 
 # ---------------------------------------------------------------------------
-VERSION = "2026-12-06c"  # la pantalla de búsqueda la compara para avisar si faltan archivos por actualizar
+VERSION = "2026-12-06d"  # la pantalla de búsqueda la compara para avisar si faltan archivos por actualizar
 
 
 class _Argumentos(argparse.ArgumentParser):

@@ -1,9 +1,9 @@
 {
- "version": "2026-12-06c",
+ "version": "2026-12-06d",
  "archivos": {
   "app.py": "a1fa61b8ed7b",
   "componentes.py": "c770b491e08a",
-  "mapeo.py": "306f445855ca",
+  "mapeo.py": "566025991a47",
   "tareas.py": "315e14837660",
   "ui.py": "b3106ad8e671",
   "motor/__init__.py": "da39a3ee5e6b",
@@ -39,7 +39,7 @@
   "paginas/cuenta.py": "a96901199ea8",
   "paginas/guia.py": "2bedf66a12c7",
   "paginas/inicio.py": "452be9ea281e",
-  "paginas/mapeo.py": "87742d7b94b1",
+  "paginas/mapeo.py": "6e5d4868a0e0",
   "paginas/tablero.py": "94e6c3556c39",
   "paginas/usuarios.py": "eb7f67680671"
  }

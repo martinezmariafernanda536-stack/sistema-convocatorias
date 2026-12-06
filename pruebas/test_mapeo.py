@@ -1152,3 +1152,40 @@ def test_tablero_no_confunde_ediciones_nuevas():
     fao = tab["PremiosFAO"]
     assert fao["Estado"] == "Edición nueva ya en el sistema"
     assert fao["Dónde está la edición nueva"] == "En Revisar convocatorias (por completar)" and "31/12/2026" in fao["Edición nueva"]
+
+
+def test_reintentar_por_completar_no_las_descarta_como_duplicadas_de_si_mismas(entorno, tmp_path, monkeypatch):
+    """Al reintentar las «Por completar», cada una se compara con las demás, no con su propia copia (antes se descartaba
+    como «duplicada» de sí misma). Las que ese error descartó se devuelven solas, salvo las que vencieron."""
+    import json as _json
+    from bandeja import flujo as F
+    from bandeja.almacen import AlmacenSQLite
+    from motor import externo as EX
+    a = AlmacenSQLite(tmp_path / "base.db")
+    base = {"Modalidad": "Beca", "Nombre de la Fuente": "Utrecht University",
+            "Cómo aplicar": "https://www.uu.nl/en/scholarships/utrecht-excellence-scholarships"}
+    F.ingresar(a, base | {"Nombre de la Convocatoria": "Utrecht Excellence Scholarships"}, "Mapeo automático · UNI-NL-01",
+               "Sistema", {"faltantes": ["Fecha Límite de Aplicación: vacía"], "intentos": 1}, estado="Por completar")
+    resp = _json.loads(_json.load(open(RAIZ / "pruebas" / "gemini_completar.json"))["candidates"][0]["content"]["parts"][0]["text"])
+    resp["fecha_limite"] = "15/12/2026"  # misma edición que la registrada (del mismo año)
+    monkeypatch.setenv("MAPEO_GEMINI_PRUEBA_COMPLETAR", "si")
+    monkeypatch.setattr(EX, "llamar", lambda *a_, **k: (_json.dumps(resp, ensure_ascii=False), []))
+    correr("completar-pendientes", "--config", str(entorno), "--prueba", str(PAGINAS), "--hoy", HOY)
+    (item,) = a.items()
+    assert item["estado"] != "Descartada", item["observacion"]
+    # reparación de las que el error ya había descartado
+    for nombre, cierre, cuando in (("Beca vigente", "1/3/2027", "2026-12-06 17:35"), ("Beca vencida", "1/1/2026", "2026-12-06 17:35"),
+                                   ("Beca vieja", "", "2026-11-20 23:10")):
+        F.ingresar(a, base | {"Nombre de la Convocatoria": nombre, "Fecha Límite de Aplicación": cierre,
+                              "Cómo aplicar": f"https://x.org/{nombre.split()[-1]}"}, "Mapeo automático · X", "Sistema", {},
+                   estado="Por completar")
+        i = next(x for x in a.items() if x["datos"]["Nombre de la Convocatoria"] == nombre)
+        F.descartar(a, i, "Sistema", f"Duplicado: ya estaba registrada este año como «{nombre}»")
+        i = a.item(i["id"])
+        i["historial"][-1]["fecha"] = cuando
+        a.guardar_item(i)
+    assert programa.reparar_descartadas_por_error(a, date(2026, 12, 6)) == 1
+    estados = {x["datos"]["Nombre de la Convocatoria"]: x["estado"] for x in a.items()}
+    assert estados["Beca vigente"] == "Por completar"
+    assert estados["Beca vencida"] == estados["Beca vieja"] == "Descartada"
+    assert programa.reparar_descartadas_por_error(a, date(2026, 12, 6)) == 0
